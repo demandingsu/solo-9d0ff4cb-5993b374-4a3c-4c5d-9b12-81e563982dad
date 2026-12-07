@@ -11,9 +11,12 @@
   const state = {
     data: null,            // 最近一次 /api/state 快照
     target: null,          // 本轮目标 {groupIndex,dots,label,bits,layoutId,swaps,keys,keySet}
+    pendingTarget: null,   // 试按进行中从矩阵/按钮预选的下一轮目标（开始下一轮时生效）
+    manualNext: null,      // 老师手选的下一组（回执快照更新后仍保留；null 时跟系统建议）
     round: 'idle',         // 'idle' | 'running'
     capture: null,         // 本轮采集缓冲
     lastResult: null,      // 最近一次服务端判定的 trial
+    resultTarget: null,    // 最近一轮结果对应的目标（供“再测一次相同键位”）
     submitError: null,
     lastPayload: null,
     submitting: false,
@@ -128,6 +131,48 @@
       return targetFromGroupView(analysis.recommendation, analysis.recommendation.groups[0]);
     }
     return null;
+  }
+
+  function sameTarget(a, b) {
+    if (!a || !b) return false;
+    return a.bits === b.bits && a.groupIndex === b.groupIndex && a.keySet === b.keySet;
+  }
+
+  // 在最新快照中按 bits + 点组索引重新解析目标（保证键位随最新配置渲染）。
+  function resolveTarget(analysis, bits, groupIndex) {
+    if (!analysis) return null;
+    const layout = analysis.layouts.find((l) => l.bits === bits);
+    if (!layout) return null;
+    const gv = layout.groups[groupIndex];
+    return gv ? targetFromGroupView(layout, gv) : null;
+  }
+
+  function findMatrixTarget(bits, groupIndex) {
+    return resolveTarget(state.data && state.data.analysis, bits, groupIndex);
+  }
+
+  // 矩阵/推荐按钮选择目标：试按进行中或回执提交中只预选（下一轮生效），本轮提示与判定不变；
+  // 空闲时立即切换为本轮目标。
+  function selectTarget(t, toastMsg) {
+    if (!t) return;
+    if (state.round === 'running' || state.submitting) {
+      state.pendingTarget = t;
+      state.manualNext = t;
+      toast(toastMsg || `已预选下一轮：点组 ${t.label}（${t.keys.map((k) => k.toUpperCase()).join(' + ')}），本轮结果仍按原键组记录`);
+      renderTarget();
+      renderMatrix();
+      return;
+    }
+    state.target = t;
+    state.manualNext = null;
+    state.lastResult = null;
+    state.submitError = null;
+    renderTarget();
+    renderResult();
+    renderMatrix();
+    updateButtons();
+    $('#roundCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    toast(toastMsg || `本轮目标：点组 ${t.label}，按 ${t.keys.map((k) => k.toUpperCase()).join(' + ')}`);
   }
 
   // -------------------------------------------------------------------------
@@ -266,10 +311,13 @@
       const snap = await api('/api/config', { method: 'PUT', body: JSON.stringify(cfg) });
       state.data = snap;
       state.lastResult = null;
+      state.resultTarget = null;
       state.submitError = null;
       state.withdrawNotice = null;
       state.round = 'idle';
       state.capture = null;
+      state.pendingTarget = null;
+      state.manualNext = null;
       state.target = initialTarget(snap.analysis);
       renderAll();
       msg.className = 'form-msg ok';
@@ -317,7 +365,25 @@
       return `<span class="${cls}">点${i + 1} <b>${esc((backup ? d.backup : d.primary).toUpperCase())}</b> ${backup ? '备' : '原'}</span>`;
     }).join('');
 
+    // 试按进行中/回执提交中：本轮目标在点击“开始试按”时已锁定，提示/采集/记录都以此为准；
+    // 矩阵中点选的下一组只做预选，本轮结束后才生效。
+    const busy = state.round === 'running' || state.submitting;
+    const runningNotice = busy ? `
+      <div class="round-lock" role="status">
+        <span class="lock-tag">${state.submitting ? '本轮已提交' : '本轮已锁定'}</span>
+        <span>提示、采集判定与记录均以本组实体键（${esc(t.keys.map((k) => k.toUpperCase()).join(' + '))}）为准，中途点矩阵不会改变本轮。</span>
+      </div>` : '';
+    const pending = busy && state.pendingTarget && !sameTarget(state.pendingTarget, t) ? `
+      <div class="pending-target" role="status">
+        <span class="lock-tag pending">已预选下一轮</span>
+        <span>点组 ${esc(state.pendingTarget.label)} · 摆法 #${state.pendingTarget.layoutId} ·
+          键位 ${state.pendingTarget.keys.map((k) => `<span class="keycap small-cap">${esc(k.toUpperCase())}</span>`).join('')}
+          （本轮结束后生效）</span>
+      </div>` : '';
+
     box.innerHTML = `
+      ${runningNotice}
+      ${pending}
       <div class="target-top">
         <div class="target-group">
           ${brailleHTML(t.dots, true)}
@@ -379,16 +445,17 @@
       box.className = 'result-banner void';
       box.innerHTML = `
         <div class="rb-title"><span class="rb-ico void">!</span>本轮已作废（不计入证据）</div>
-        <div class="rb-detail">${esc(reasonText('blur'))}。请保持本窗口聚焦，重新点“开始试按”。</div>`;
+        <div class="rb-detail">${esc(reasonText('blur'))}。本键组为点组 ${esc(t.groupLabel)}（${esc(t.keys.map((k) => k.toUpperCase()).join(' + '))}），请保持本窗口聚焦，重新点“开始试按”。</div>`;
       return;
     }
 
+    const keyText = t.keys.map((k) => k.toUpperCase()).join(' + ');
     if (t.verdict === 'pass') {
       box.className = 'result-banner pass';
       box.innerHTML = `
-        <div class="rb-title"><span class="rb-ico ok">✓</span>本轮通过：${esc(t.keys.map((k) => k.toUpperCase()).join(' + '))} 曾全部同时按住，且整轮无多余键。</div>
+        <div class="rb-title"><span class="rb-ico ok">✓</span>本轮通过：点组 ${esc(t.groupLabel)} 的 ${esc(keyText)} 曾全部同时按住，且整轮无多余键。</div>
         <div class="rb-actions">
-          <button type="button" class="btn btn-small btn-primary" data-action="restart">再测一次相同键位</button>
+          <button type="button" class="btn btn-small btn-primary" data-action="restart">再测一次相同键位（${esc(keyText)}）</button>
         </div>`;
       return;
     }
@@ -403,11 +470,11 @@
       : '';
     box.className = 'result-banner fail';
     box.innerHTML = `
-      <div class="rb-title"><span class="rb-ico bad">✕</span>本轮未通过</div>
+      <div class="rb-title"><span class="rb-ico bad">✕</span>本轮未通过：点组 ${esc(t.groupLabel)}（${esc(keyText)}）</div>
       <div class="rb-detail">${esc(reasons)}${extra ? `（多余键：${esc(extra)}）` : ''}</div>
       ${log}
       <div class="rb-actions">
-        <button type="button" class="btn btn-small btn-primary" data-action="restart">再测一次相同键位</button>
+        <button type="button" class="btn btn-small btn-primary" data-action="restart">再测一次相同键位（${esc(keyText)}）</button>
       </div>`;
   }
 
@@ -421,7 +488,16 @@
   }
 
   function startRound() {
-    if (!state.target || state.round === 'running' || state.submitting) return;
+    // 仅在空闲（非试按中、非回执提交中）时开启；允许结果横幅的“再测一次”在同一点击里
+    // 先切目标再调用本函数（此时 round 已为 idle）。
+    if (!state.target || state.round !== 'idle' || state.submitting) return;
+    // 上一轮结束后从矩阵预选的下一组，在开启新一轮时正式生效。
+    if (state.pendingTarget && !sameTarget(state.pendingTarget, state.target)) {
+      state.target = state.pendingTarget;
+      state.manualNext = state.pendingTarget;
+    }
+    state.pendingTarget = null;
+    state.resultTarget = state.target;
     state.lastResult = null;
     state.submitError = null;
     state.lastPayload = null;
@@ -435,6 +511,7 @@
       blurred: false,
     };
     state.round = 'running';
+    renderTarget();
     renderResult();
     renderLive();
     updateButtons();
@@ -457,10 +534,12 @@
   async function submitReport(payload) {
     state.submitting = true;
     updateButtons();
+    renderTarget();   // 进入等回执态：锁定横幅切换为“本轮已提交”，并允许矩阵预选下一组
     try {
       const snap = await api('/api/trials', { method: 'POST', body: JSON.stringify(payload) });
       state.lastResult = snap.trial;
-      applySnapshot(snap, true);
+      // 失焦作废不产生证据、系统引导不变，无需把手选状态钉住。
+      applySnapshot(snap, true, snap.trial && snap.trial.verdict !== 'void');
     } catch (err) {
       state.submitError = err.message;
       state.lastPayload = payload;
@@ -641,10 +720,16 @@
       const cells = l.groups.map((gv) => {
         const cls = gv.evidence === 'pass' ? 'ev-pass' : gv.evidence === 'fail' ? 'ev-fail' : 'ev-none';
         const icon = gv.evidence === 'pass' ? '✓' : gv.evidence === 'fail' ? '✗' : '·';
+        const isCurrent = state.target && state.target.bits === l.bits && state.target.groupIndex === gv.index;
+        const isPending = state.pendingTarget && state.pendingTarget.bits === l.bits && state.pendingTarget.groupIndex === gv.index;
+        const selCls = isPending ? 'cell-pending' : isCurrent ? 'cell-current' : '';
+        const selTitle = isPending ? '｜已预选为下一轮（本轮结束后生效）'
+          : isCurrent ? (state.round === 'running' || state.submitting ? '｜本轮锁定目标' : '｜当前本轮目标') : '';
         const title = `摆法#${l.id} 点组${gv.label}：${gv.keys.join('').toUpperCase()}｜` +
-          (gv.evidence === 'pass' ? '最近有效试按通过' : gv.evidence === 'fail' ? '最近有效试按失败' : '尚无有效试按');
-        return `<td><button type="button" class="cell-btn ${cls}" data-action="matrix-target"
-          data-bits="${l.bits}" data-gi="${gv.index}" title="${esc(title)}" aria-label="${esc(title)}">${icon}</button></td>`;
+          (gv.evidence === 'pass' ? '最近有效试按通过' : gv.evidence === 'fail' ? '最近有效试按失败' : '尚无有效试按') + selTitle;
+        return `<td><button type="button" class="cell-btn ${cls} ${selCls}" data-action="matrix-target"
+          data-bits="${l.bits}" data-gi="${gv.index}" title="${esc(title)}" aria-label="${esc(title)}"
+          ${isCurrent ? 'aria-current="true"' : ''}>${icon}</button></td>`;
       }).join('');
       const rowCls = ['row-' + l.state, l.id === (a.recommendation && a.recommendation.id) ? 'row-recommended' : ''].join(' ');
       return `<tr class="${rowCls}">
@@ -704,9 +789,11 @@
   // -------------------------------------------------------------------------
   // 快照应用
   // -------------------------------------------------------------------------
-  function applySnapshot(snap, fromTrial = false) {
+  function applySnapshot(snap, fromTrial = false, evidenceChanged = true) {
     const prevRecId = state.data && state.data.analysis && state.data.analysis.recommendation
       ? state.data.analysis.recommendation.id : null;
+    const lockedTarget = state.target;          // 本轮锁定/结果横幅对应的目标
+    const pending = state.pendingTarget;        // 试按中或等回执时手选的下一组
     state.data = snap;
 
     if (fromTrial) {
@@ -716,12 +803,31 @@
       } else if (newRecId != null) {
         state.withdrawNotice = null;
       }
-      if (snap.analysis.next) {
-        state.target = snap.analysis.next;
-      } else if (snap.analysis.status === 'no-solution') {
-        state.target = null;
+      const analysis = snap.analysis;
+      // 回执照常更新证据与推荐；老师手选（含试按中预选、等回执时点矩阵）的下一组保留，
+      // 没手选才跟系统建议 next；无解且无手选时清空目标。
+      let nextT = null;
+      if (!evidenceChanged) {
+        // 失焦作废：证据未变，系统引导不变；有手选就用手选，否则维持本轮目标可直接重测。
+        nextT = pending
+          ? (resolveTarget(analysis, pending.bits, pending.groupIndex) || pending)
+          : lockedTarget;
+        state.manualNext = pending ? nextT : state.manualNext;
+      } else if (pending) {
+        nextT = resolveTarget(analysis, pending.bits, pending.groupIndex) || pending;
+        state.manualNext = nextT;
+      } else if (state.manualNext) {
+        nextT = resolveTarget(analysis, state.manualNext.bits, state.manualNext.groupIndex) || state.manualNext;
+        state.manualNext = nextT;
+      } else if (analysis.next) {
+        nextT = analysis.next;
+      } else if (analysis.status === 'no-solution') {
+        nextT = null;
+      } else {
+        nextT = lockedTarget;  // recommended 且无 next：保留刚测的目标，便于复测/看结果
       }
-      // recommended 且 next=null：保留刚测的目标（便于复测/看结果）
+      state.pendingTarget = null;
+      state.target = nextT;
     }
     renderAll();
   }
@@ -782,8 +888,11 @@
       try {
         const snap = await api('/api/clear-evidence', { method: 'POST' });
         state.lastResult = null;
+        state.resultTarget = null;
         state.submitError = null;
         state.withdrawNotice = null;
+        state.pendingTarget = null;
+        state.manualNext = null;
         state.target = initialTarget(snap.analysis);
         state.data = snap;
         renderAll();
@@ -793,22 +902,15 @@
       }
     });
 
-    // 矩阵单元格：设定任意 摆法×点组 为本轮目标
+    // 矩阵单元格：设定任意 摆法×点组 为本轮目标（试按进行中/回执提交中则预选为下一轮）
     $('#matrixWrap').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-action="matrix-target"]');
       if (!btn || !state.data) return;
       const bits = Number(btn.dataset.bits);
       const gi = Number(btn.dataset.gi);
-      const layout = state.data.analysis.layouts.find((l) => l.bits === bits);
-      const gv = layout.groups[gi];
-      state.target = targetFromGroupView(layout, gv);
-      state.lastResult = null;
-      state.submitError = null;
-      renderTarget();
-      renderResult();
-      updateButtons();
-      $('#roundCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-      toast(`本轮目标：点组 ${gv.label}，按 ${gv.keys.map((k) => k.toUpperCase()).join(' + ')}`);
+      const t = findMatrixTarget(bits, gi);
+      if (!t) return;
+      selectTarget(t);
     });
 
     // 推荐卡片内的复测按钮
@@ -817,25 +919,13 @@
       if (retest && state.data && state.data.analysis.recommendation) {
         const rec = state.data.analysis.recommendation;
         const gi = Number(retest.dataset.gi);
-        state.target = targetFromGroupView(rec, rec.groups[gi]);
-        state.lastResult = null;
-        state.submitError = null;
-        renderTarget();
-        renderResult();
-        updateButtons();
-        $('#roundCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        toast(`复测：点组 ${rec.groups[gi].label}，按 ${rec.groups[gi].keys.map((k) => k.toUpperCase()).join(' + ')}`);
+        selectTarget(targetFromGroupView(rec, rec.groups[gi]),
+          `复测：点组 ${rec.groups[gi].label}，按 ${rec.groups[gi].keys.map((k) => k.toUpperCase()).join(' + ')}`);
         return;
       }
       const useNext = e.target.closest('button[data-action="use-next"]');
       if (useNext && state.data.analysis.next) {
-        state.target = state.data.analysis.next;
-        state.lastResult = null;
-        state.submitError = null;
-        renderTarget();
-        renderResult();
-        updateButtons();
-        $('#roundCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        selectTarget(state.data.analysis.next);
         return;
       }
       const dismiss = e.target.closest('button[data-action="dismiss-withdraw"]');
@@ -848,7 +938,23 @@
     // 结果横幅内动作（事件委托，横幅内容会重绘）
     $('#resultBanner').addEventListener('click', (e) => {
       const restart = e.target.closest('button[data-action="restart"]');
-      if (restart) { startRound(); return; }
+      if (restart) {
+        // “再测一次相同键位”：重测这条结果对应的实体键组，而不是当前系统引导。
+        if (state.submitting || state.round === 'running') return;
+        if (state.resultTarget) {
+          const t = findMatrixTarget(state.resultTarget.bits, state.resultTarget.groupIndex) || state.resultTarget;
+          state.target = t;
+          state.manualNext = null;
+          state.pendingTarget = null;
+          state.lastResult = null;
+          state.submitError = null;
+          renderTarget();
+          renderResult();
+          renderMatrix();
+        }
+        startRound();
+        return;
+      }
       const retry = e.target.closest('button[data-action="retry"]');
       if (retry && state.lastPayload) {
         state.submitError = null;

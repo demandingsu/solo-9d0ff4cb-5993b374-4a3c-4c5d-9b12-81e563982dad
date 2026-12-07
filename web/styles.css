@@ -158,6 +158,19 @@ code { background: #eef2f7; border: 1px solid var(--line); border-radius: 6px; p
 
 /* ---------- 本轮目标 ---------- */
 .target-panel { margin: .8rem 0 .4rem; }
+.round-lock, .pending-target {
+  display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
+  border-radius: 10px; padding: .5rem .8rem; margin-bottom: .55rem;
+  font-size: .9rem; font-weight: 600;
+}
+.round-lock { background: var(--primary-soft); border: 1px solid #a9c0f5; color: var(--primary-dark); }
+.pending-target { background: var(--warn-soft); border: 1px solid #e7c887; color: var(--warn); }
+.lock-tag {
+  display: inline-flex; align-items: center; border-radius: 999px;
+  padding: .12rem .6rem; font-size: .78rem; font-weight: 800; white-space: nowrap;
+  background: var(--primary); color: #fff;
+}
+.lock-tag.pending { background: var(--warn); }
 .target-top { display: flex; align-items: center; gap: 1.1rem; flex-wrap: wrap; }
 .target-group { display: flex; align-items: center; gap: .8rem; }
 .target-group .tg-label { font-size: 1.05rem; font-weight: 800; }
@@ -284,6 +297,8 @@ table.matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-s
 .cell-btn.ev-pass { background: var(--ok-soft); color: var(--ok); border-color: #9bd8b2; }
 .cell-btn.ev-fail { background: var(--danger-soft); color: var(--danger); border-color: #f0a8a8; }
 .cell-btn.ev-none { color: #b6c0d0; }
+.cell-btn.cell-current { outline: 3px solid var(--primary); outline-offset: 1px; }
+.cell-btn.cell-pending { outline: 3px dashed var(--warn); outline-offset: 1px; background: var(--warn-soft); color: var(--warn); }
 
 /* ---------- 历史 ---------- */
 .history-list { display: flex; flex-direction: column; gap: .45rem; margin-top: .8rem; }
